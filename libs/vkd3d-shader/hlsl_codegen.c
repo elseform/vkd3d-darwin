@@ -10096,11 +10096,89 @@ static bool nodes_are_equivalent(const struct hlsl_ir_node *c1, const struct hls
     return false;
 }
 
+/* Results of evaluate_conditionals_recurse() per expression node. The expressions form a DAG,
+ * and an unrolled loop that accumulates under a condition shares every earlier sum between
+ * the two arms of the next conditional, so walking it as a tree is exponential in the
+ * number of iterations. */
+struct evaluate_conditionals_cache
+{
+    struct evaluate_conditionals_entry
+    {
+        const struct hlsl_ir_node *key;
+        struct hlsl_ir_node *value;
+    } *entries;
+    size_t capacity, count;
+};
+
+static size_t evaluate_conditionals_hash(const struct hlsl_ir_node *node, size_t capacity)
+{
+    return (((uintptr_t)node >> 4) * 2654435761u) & (capacity - 1);
+}
+
+static bool evaluate_conditionals_cache_get(const struct evaluate_conditionals_cache *cache,
+        const struct hlsl_ir_node *node, struct hlsl_ir_node **value)
+{
+    size_t i;
+
+    if (!cache->capacity)
+        return false;
+
+    for (i = evaluate_conditionals_hash(node, cache->capacity); cache->entries[i].key;
+            i = (i + 1) & (cache->capacity - 1))
+    {
+        if (cache->entries[i].key == node)
+        {
+            *value = cache->entries[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Not caching when memory runs out only costs time. */
+static void evaluate_conditionals_cache_put(struct evaluate_conditionals_cache *cache,
+        const struct hlsl_ir_node *node, struct hlsl_ir_node *value)
+{
+    size_t i;
+
+    if ((cache->count + 1) * 2 > cache->capacity)
+    {
+        size_t new_capacity = cache->capacity ? cache->capacity * 2 : 64;
+        struct evaluate_conditionals_entry *entries;
+
+        if (!(entries = vkd3d_calloc(new_capacity, sizeof(*entries))))
+            return;
+
+        for (i = 0; i < cache->capacity; ++i)
+        {
+            size_t j;
+
+            if (!cache->entries[i].key)
+                continue;
+            for (j = evaluate_conditionals_hash(cache->entries[i].key, new_capacity); entries[j].key;
+                    j = (j + 1) & (new_capacity - 1))
+                ;
+            entries[j] = cache->entries[i];
+        }
+        vkd3d_free(cache->entries);
+        cache->entries = entries;
+        cache->capacity = new_capacity;
+    }
+
+    for (i = evaluate_conditionals_hash(node, cache->capacity); cache->entries[i].key;
+            i = (i + 1) & (cache->capacity - 1))
+        ;
+    cache->entries[i].key = node;
+    cache->entries[i].value = value;
+    ++cache->count;
+}
+
 /* Replaces all conditionals in an expression chain of the form (cond ? x : y)
- * with x or y, assuming cond = cond_value. */
+ * with x or y, assuming cond = cond_value. The cache is only valid for one
+ * (cond, cond_value) pair. */
 static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
-        struct hlsl_block *block, const struct hlsl_ir_node *cond, bool cond_value,
-        struct hlsl_ir_node *instr, const struct vkd3d_shader_location *loc)
+        struct evaluate_conditionals_cache *cache, struct hlsl_block *block, const struct hlsl_ir_node *cond,
+        bool cond_value, struct hlsl_ir_node *instr, const struct vkd3d_shader_location *loc)
 {
     struct hlsl_ir_node *operands[HLSL_MAX_OPERANDS] = {0};
     struct hlsl_ir_expr *expr;
@@ -10110,14 +10188,18 @@ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
 
     if (instr->type != HLSL_IR_EXPR)
         return NULL;
+    if (evaluate_conditionals_cache_get(cache, instr, &res))
+        return res;
     expr = hlsl_ir_expr(instr);
 
     if (expr->op == HLSL_OP3_TERNARY && nodes_are_equivalent(cond, expr->operands[0].node))
     {
         struct hlsl_ir_node *x = cond_value ? expr->operands[1].node : expr->operands[2].node;
 
-        res = evaluate_conditionals_recurse(ctx, block, cond, cond_value, x, loc);
-        return res ? res : x;
+        res = evaluate_conditionals_recurse(ctx, cache, block, cond, cond_value, x, loc);
+        res = res ? res : x;
+        evaluate_conditionals_cache_put(cache, instr, res);
+        return res;
     }
 
     for (i = 0; i < HLSL_MAX_OPERANDS; ++i)
@@ -10125,7 +10207,8 @@ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
         if (!expr->operands[i].node)
             break;
 
-        operands[i] = evaluate_conditionals_recurse(ctx, block, cond, cond_value, expr->operands[i].node, loc);
+        operands[i] = evaluate_conditionals_recurse(ctx, cache, block, cond, cond_value,
+                expr->operands[i].node, loc);
 
         if (operands[i])
             progress = true;
@@ -10133,15 +10216,18 @@ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
             operands[i] = expr->operands[i].node;
     }
 
+    res = NULL;
     if (progress)
-        return hlsl_block_add_expr(ctx, block, expr->op, operands, expr->node.data_type, loc);
+        res = hlsl_block_add_expr(ctx, block, expr->op, operands, expr->node.data_type, loc);
 
-    return NULL;
+    evaluate_conditionals_cache_put(cache, instr, res);
+    return res;
 }
 
 static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
         struct hlsl_ir_node *instr, struct hlsl_block *block)
 {
+    struct evaluate_conditionals_cache cache = {0};
     struct hlsl_ir_node *c, *x, *y, *res_x, *res_y;
     struct hlsl_ir_expr *expr, *ec;
 
@@ -10194,8 +10280,11 @@ static struct hlsl_ir_node *fold_conditional_identities(struct hlsl_ctx *ctx,
     if (ec && ec->op == HLSL_OP1_LOGIC_NOT)
         return hlsl_add_conditional(ctx, block, ec->operands[0].node, y, x);
 
-    res_x = evaluate_conditionals_recurse(ctx, block, c, true, x, &instr->loc);
-    res_y = evaluate_conditionals_recurse(ctx, block, c, false, y, &instr->loc);
+    res_x = evaluate_conditionals_recurse(ctx, &cache, block, c, true, x, &instr->loc);
+    vkd3d_free(cache.entries);
+    memset(&cache, 0, sizeof(cache));
+    res_y = evaluate_conditionals_recurse(ctx, &cache, block, c, false, y, &instr->loc);
+    vkd3d_free(cache.entries);
     if (res_x || res_y)
         return hlsl_add_conditional(ctx, block, c, res_x ? res_x : x, res_y ? res_y : y);
 
