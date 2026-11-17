@@ -2911,6 +2911,57 @@ static void test_hlsl_input_used_mask(void)
     vkd3d_shader_free_shader_code(&dxbc);
 }
 
+static void test_hlsl_pow_marker_in_conditionals(void)
+{
+    struct vkd3d_shader_hlsl_source_info hlsl_info = {.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO};
+    struct vkd3d_shader_compile_info compile_info = {.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO};
+    struct vkd3d_shader_code dxbc, text;
+    char *asm_text;
+    int rc;
+
+    /* pow() with a constant exponent is expanded into multiplications, the way fxc does, so a negative base
+     * stays finite. Rebuilding the expression while a conditional is replaced by its branch used to drop the
+     * marker that makes the expansion possible, leaving log2/exp2. */
+    static const char ps_source[] =
+        "float4 p;\n"
+        "float4 main() : SV_Target\n"
+        "{\n"
+        "    bool c = p.x > 0.0;\n"
+        "    float a = c ? p.y : p.z;\n"
+        "    float b = c ? pow(a, 2.0) : 1.0;\n"
+        "    return c ? b * pow(a, 4.0) : 0.0;\n"
+        "}\n";
+
+    compile_info.source.code = ps_source;
+    compile_info.source.size = strlen(ps_source);
+    compile_info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    compile_info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
+    compile_info.log_level = VKD3D_SHADER_LOG_INFO;
+    compile_info.next = &hlsl_info;
+    hlsl_info.profile = "ps_5_0";
+
+    rc = vkd3d_shader_compile(&compile_info, &dxbc, NULL);
+    ok(rc == VKD3D_OK, "Got unexpected error code %d.\n", rc);
+
+    compile_info.source_type = VKD3D_SHADER_SOURCE_DXBC_TPF;
+    compile_info.source = dxbc;
+    compile_info.target_type = VKD3D_SHADER_TARGET_D3D_ASM;
+    compile_info.next = NULL;
+
+    rc = vkd3d_shader_compile(&compile_info, &text, NULL);
+    ok(rc == VKD3D_OK, "Got unexpected error code %d.\n", rc);
+
+    asm_text = calloc(1, text.size + 1);
+    memcpy(asm_text, text.code, text.size);
+    ok(!strstr(asm_text, "log "), "Got an unexpanded log2:\n%s\n", asm_text);
+    ok(!strstr(asm_text, "exp "), "Got an unexpanded exp2:\n%s\n", asm_text);
+    ok(strstr(asm_text, "mul "), "Got no multiplication:\n%s\n", asm_text);
+    free(asm_text);
+
+    vkd3d_shader_free_shader_code(&text);
+    vkd3d_shader_free_shader_code(&dxbc);
+}
+
 START_TEST(vkd3d_shader_api)
 {
     setlocale(LC_ALL, "");
@@ -2932,4 +2983,5 @@ START_TEST(vkd3d_shader_api)
     run_test(test_scan_global_flags);
     run_test(test_hlsl_locale);
     run_test(test_hlsl_input_used_mask);
+    run_test(test_hlsl_pow_marker_in_conditionals);
 }
