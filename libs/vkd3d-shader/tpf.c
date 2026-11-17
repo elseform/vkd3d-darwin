@@ -4560,6 +4560,66 @@ static void tpf_write_section(struct tpf_compiler *tpf, uint32_t tag, const stru
     add_section(tpf, tag, &buffer);
 }
 
+/* The HLSL front end reports every declared input component as read
+ * (`used_mask = mask`), so a vertex input the shader never uses still looks
+ * "always read" to a consumer of the signature, such as a Direct3D 11 input
+ * layout check. Derive the mask from the instructions instead.
+ *
+ * Only user semantics of vertex and pixel shaders are changed. Components are
+ * taken from the swizzle of each source, which can over-approximate (never
+ * under-approximate) what the instruction reads. Relative addressing of the
+ * input file, or anything not understood, keeps the full mask. */
+static void tpf_update_input_used_masks(struct vsir_program *program)
+{
+    struct vsir_program_iterator it = vsir_program_iterator(&program->instructions);
+    enum vkd3d_shader_type type = program->shader_version.type;
+    uint32_t read_mask[32] = {0};
+    struct vsir_instruction *ins;
+    unsigned int i, j;
+
+    if (type != VKD3D_SHADER_TYPE_VERTEX && type != VKD3D_SHADER_TYPE_PIXEL)
+        return;
+
+    for (ins = vsir_program_iterator_head(&it); ins; ins = vsir_program_iterator_next(&it))
+    {
+        for (i = 0; i < ins->src_count; ++i)
+        {
+            const struct vsir_src_operand *src = &ins->src[i];
+            uint32_t mask = VKD3DSP_WRITEMASK_ALL;
+
+            if (src->reg.type != VSIR_REGISTER_INPUT)
+                continue;
+
+            if (!src->reg.idx_count || src->reg.idx[0].rel_addr || src->reg.idx[0].offset >= ARRAY_SIZE(read_mask))
+                return;
+
+            if (src->reg.dimension == VSIR_DIMENSION_VEC4)
+            {
+                mask = 0;
+                for (j = 0; j < VKD3D_VEC4_SIZE; ++j)
+                    mask |= 1u << vsir_swizzle_get_component(src->swizzle, j);
+            }
+            read_mask[src->reg.idx[0].offset] |= mask;
+        }
+    }
+
+    for (i = 0; i < program->input_signature.element_count; ++i)
+    {
+        struct vsir_signature_element *e = &program->input_signature.elements[i];
+        uint32_t mask = 0;
+
+        if (e->sysval_semantic != VKD3D_SHADER_SV_NONE)
+            continue;
+
+        for (j = 0; j < max(e->register_count, 1u) && e->register_index + j < ARRAY_SIZE(read_mask); ++j)
+            mask |= read_mask[e->register_index + j];
+        if (e->register_index + max(e->register_count, 1u) > ARRAY_SIZE(read_mask))
+            continue;
+
+        e->used_mask = e->mask & mask;
+    }
+}
+
 int tpf_compile(struct vsir_program *program, uint64_t config_flags,
         const struct vkd3d_shader_compile_info *compile_info, const struct vkd3d_shader_code *rdef,
         struct vkd3d_shader_code *out, struct vkd3d_shader_message_context *message_context)
@@ -4575,6 +4635,8 @@ int tpf_compile(struct vsir_program *program, uint64_t config_flags,
 
     if ((ret = vsir_program_allocate_temp_registers(program, config_flags, compile_info, message_context)) < 0)
         return ret;
+
+    tpf_update_input_used_masks(program);
 
     tpf.program = program;
     tpf.location.source_name = compile_info->source_name;

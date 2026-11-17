@@ -2826,6 +2826,91 @@ static void test_hlsl_locale(void)
 #endif
 }
 
+static void test_hlsl_input_used_mask(void)
+{
+    struct vkd3d_shader_scan_signature_info signature_info = {.type = VKD3D_SHADER_STRUCTURE_TYPE_SCAN_SIGNATURE_INFO};
+    struct vkd3d_shader_hlsl_source_info hlsl_info = {.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO};
+    struct vkd3d_shader_compile_info compile_info = {.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO};
+    struct vkd3d_shader_code dxbc;
+    unsigned int i;
+    int rc;
+
+    /* The used mask of an input is the set of components the shader reads,
+     * not the set it declares: NORMAL is never read, and only .w of TANGENT
+     * is. System values keep their full mask. */
+    static const char vs_source[] =
+        "struct vs_in\n"
+        "{\n"
+        "    float4 position : POSITION;\n"
+        "    float3 normal : NORMAL;\n"
+        "    float4 tangent : TANGENT;\n"
+        "    float2 uv : TEXCOORD0;\n"
+        "};\n"
+        "float4 main(vs_in i, uint id : SV_VertexID) : SV_Position\n"
+        "{\n"
+        "    return i.position + float4(i.uv, 0, i.tangent.w) + id;\n"
+        "}\n";
+
+    static const struct
+    {
+        const char *name;
+        unsigned int mask;
+        unsigned int used_mask;
+    }
+    expect[] =
+    {
+        {"POSITION", 0xf, 0xf},
+        {"NORMAL",   0x7, 0x0},
+        {"TANGENT",  0xf, 0x8},
+        {"TEXCOORD", 0x3, 0x3},
+    };
+
+    compile_info.source.code = vs_source;
+    compile_info.source.size = strlen(vs_source);
+    compile_info.source_type = VKD3D_SHADER_SOURCE_HLSL;
+    compile_info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
+    compile_info.log_level = VKD3D_SHADER_LOG_INFO;
+    compile_info.next = &hlsl_info;
+    hlsl_info.profile = "vs_5_0";
+
+    rc = vkd3d_shader_compile(&compile_info, &dxbc, NULL);
+    ok(rc == VKD3D_OK, "Got unexpected error code %d.\n", rc);
+
+    compile_info.source_type = VKD3D_SHADER_SOURCE_DXBC_TPF;
+    compile_info.source = dxbc;
+    compile_info.next = &signature_info;
+
+    rc = vkd3d_shader_scan(&compile_info, NULL);
+    ok(rc == VKD3D_OK, "Got unexpected error code %d.\n", rc);
+
+    for (i = 0; i < signature_info.input.element_count; ++i)
+    {
+        const struct vkd3d_shader_signature_element *e = &signature_info.input.elements[i];
+        unsigned int j;
+
+        if (e->sysval_semantic != VKD3D_SHADER_SV_NONE)
+        {
+            ok(e->used_mask == e->mask, "%s: got used mask %#x, expected %#x.\n",
+                    e->semantic_name, e->used_mask, e->mask);
+            continue;
+        }
+
+        for (j = 0; j < ARRAY_SIZE(expect); ++j)
+        {
+            if (strcmp(e->semantic_name, expect[j].name))
+                continue;
+            ok(e->mask == expect[j].mask, "%s: got mask %#x.\n", e->semantic_name, e->mask);
+            ok(e->used_mask == expect[j].used_mask, "%s: got used mask %#x, expected %#x.\n",
+                    e->semantic_name, e->used_mask, expect[j].used_mask);
+            break;
+        }
+        ok(j < ARRAY_SIZE(expect), "Unexpected input %s.\n", e->semantic_name);
+    }
+
+    vkd3d_shader_free_scan_signature_info(&signature_info);
+    vkd3d_shader_free_shader_code(&dxbc);
+}
+
 START_TEST(vkd3d_shader_api)
 {
     setlocale(LC_ALL, "");
@@ -2846,4 +2931,5 @@ START_TEST(vkd3d_shader_api)
     run_test(test_query_denormal_mode);
     run_test(test_scan_global_flags);
     run_test(test_hlsl_locale);
+    run_test(test_hlsl_input_used_mask);
 }
