@@ -10218,7 +10218,13 @@ static struct hlsl_ir_node *evaluate_conditionals_recurse(struct hlsl_ctx *ctx,
 
     res = NULL;
     if (progress)
+    {
         res = hlsl_block_add_expr(ctx, block, expr->op, operands, expr->node.data_type, loc);
+        /* The rebuilt log2/exp2 of a pow() must stay marked, or lower_pow_constant_exponent() never sees it
+         * and the pair folds to NaN for a negative base where fxc returns the multiplied value. */
+        if (res && res->type == HLSL_IR_EXPR)
+            hlsl_ir_expr(res)->from_pow = expr->from_pow;
+    }
 
     evaluate_conditionals_cache_put(cache, instr, res);
     return res;
