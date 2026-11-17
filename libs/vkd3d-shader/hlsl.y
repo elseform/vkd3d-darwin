@@ -1455,6 +1455,28 @@ static bool parse_reservation_space(const char *string, uint32_t *space)
     return !ascii_strncasecmp(string, "space", 5) && sscanf(string + 5, "%u", space);
 }
 
+static bool hlsl_shader_target_matches(struct hlsl_ctx *ctx, const char *target)
+{
+    enum vkd3d_shader_type type;
+
+    if (!ascii_strcasecmp(target, "ps") || !ascii_strncasecmp(target, "ps_", 3))
+        type = VKD3D_SHADER_TYPE_PIXEL;
+    else if (!ascii_strcasecmp(target, "vs") || !ascii_strncasecmp(target, "vs_", 3))
+        type = VKD3D_SHADER_TYPE_VERTEX;
+    else if (!ascii_strcasecmp(target, "gs") || !ascii_strncasecmp(target, "gs_", 3))
+        type = VKD3D_SHADER_TYPE_GEOMETRY;
+    else if (!ascii_strcasecmp(target, "hs") || !ascii_strncasecmp(target, "hs_", 3))
+        type = VKD3D_SHADER_TYPE_HULL;
+    else if (!ascii_strcasecmp(target, "ds") || !ascii_strncasecmp(target, "ds_", 3))
+        type = VKD3D_SHADER_TYPE_DOMAIN;
+    else if (!ascii_strcasecmp(target, "cs") || !ascii_strncasecmp(target, "cs_", 3))
+        type = VKD3D_SHADER_TYPE_COMPUTE;
+    else
+        return false;
+
+    return ctx->profile && ctx->profile->type == type;
+}
+
 static struct hlsl_reg_reservation parse_packoffset(struct hlsl_ctx *ctx, const char *reg_string,
         const char *swizzle, const struct vkd3d_shader_location *loc)
 {
@@ -8011,12 +8033,15 @@ colon_attributes:
         }
     | colon_attributes register_reservation
         {
-            if ($$.reg_reservation.reg_type)
-                hlsl_fixme(ctx, &@2, "Multiple register() reservations.");
+            if ($2.reg_type)
+            {
+                if ($$.reg_reservation.reg_type)
+                    hlsl_fixme(ctx, &@2, "Multiple register() reservations.");
 
-            $$.reg_reservation.reg_type = $2.reg_type;
-            $$.reg_reservation.reg_index = $2.reg_index;
-            $$.reg_reservation.reg_space = $2.reg_space;
+                $$.reg_reservation.reg_type = $2.reg_type;
+                $$.reg_reservation.reg_index = $2.reg_index;
+                $$.reg_reservation.reg_space = $2.reg_space;
+            }
         }
     | colon_attributes packoffset_reservation
         {
@@ -8091,7 +8116,8 @@ register_reservation:
             memset(&$$, 0, sizeof($$));
             if (parse_reservation_index(ctx, $6, 0, &$$))
             {
-                hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
+                if (!hlsl_shader_target_matches(ctx, $4))
+                    memset(&$$, 0, sizeof($$));
             }
             else if (parse_reservation_space($6, &$$.reg_space))
             {
@@ -8128,13 +8154,14 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier '[' expr ']' ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+            if (hlsl_shader_target_matches(ctx, $4))
             {
-                hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register reservation '%s'.", $6);
+                if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+                {
+                    hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Invalid register reservation '%s'.", $6);
+                }
             }
 
             vkd3d_free($4);
@@ -8143,16 +8170,17 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier ',' any_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, 0, &$$))
-                hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register reservation '%s'.", $6);
+            if (hlsl_shader_target_matches(ctx, $4))
+            {
+                if (!parse_reservation_index(ctx, $6, 0, &$$))
+                    hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Invalid register reservation '%s'.", $6);
 
-            if (!parse_reservation_space($8, &$$.reg_space))
-                hlsl_error(ctx, &@8, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register space reservation '%s'.", $8);
+                if (!parse_reservation_space($8, &$$.reg_space))
+                    hlsl_error(ctx, &@8, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Invalid register space reservation '%s'.", $8);
+            }
 
             vkd3d_free($4);
             vkd3d_free($6);
@@ -8160,18 +8188,19 @@ register_reservation:
         }
     | ':' KW_REGISTER '(' any_identifier ',' any_identifier '[' expr ']' ',' any_identifier ')'
         {
-            hlsl_fixme(ctx, &@4, "Reservation shader target %s.", $4);
-
             memset(&$$, 0, sizeof($$));
-            if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+            if (hlsl_shader_target_matches(ctx, $4))
             {
-                hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register reservation '%s'.", $6);
-            }
+                if (!parse_reservation_index(ctx, $6, evaluate_static_expression_as_uint(ctx, $8, &@8), &$$))
+                {
+                    hlsl_error(ctx, &@6, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Invalid register reservation '%s'.", $6);
+                }
 
-            if (!parse_reservation_space($11, &$$.reg_space))
-                hlsl_error(ctx, &@11, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
-                        "Invalid register space reservation '%s'.", $11);
+                if (!parse_reservation_space($11, &$$.reg_space))
+                    hlsl_error(ctx, &@11, VKD3D_SHADER_ERROR_HLSL_INVALID_RESERVATION,
+                            "Invalid register space reservation '%s'.", $11);
+            }
 
             vkd3d_free($4);
             vkd3d_free($6);
