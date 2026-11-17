@@ -3913,6 +3913,12 @@ static bool is_same_vectorizable_expr(struct hlsl_ir_expr *a, struct hlsl_ir_exp
     if (a->op != b->op)
         return false;
 
+    /* The combined expression takes its type from the first member, so members must agree on it:
+     * two casts of the same source (int to uint for an array index, int to float for arithmetic) differ
+     * only in their destination type. */
+    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
+        return false;
+
     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
     {
         if (!a->operands[j].node)
