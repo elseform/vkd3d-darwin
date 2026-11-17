@@ -2782,10 +2782,14 @@ static struct hlsl_ir_node *clone_expr(struct hlsl_ctx *ctx, struct clone_instr_
     struct hlsl_ir_node *operands[HLSL_MAX_OPERANDS];
     unsigned int i;
 
+    struct hlsl_ir_node *dst;
+
     for (i = 0; i < ARRAY_SIZE(operands); ++i)
         operands[i] = map_instr(map, src->operands[i].node);
 
-    return hlsl_new_expr(ctx, src->op, operands, src->node.data_type, &src->node.loc);
+    if ((dst = hlsl_new_expr(ctx, src->op, operands, src->node.data_type, &src->node.loc)))
+        hlsl_ir_expr(dst)->from_pow = src->from_pow;
+    return dst;
 }
 
 static struct hlsl_ir_node *clone_if(struct hlsl_ctx *ctx, struct clone_instr_map *map, struct hlsl_ir_if *src)

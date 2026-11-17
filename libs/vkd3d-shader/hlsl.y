@@ -4548,7 +4548,7 @@ static bool intrinsic_noise(struct hlsl_ctx *ctx,
 static bool intrinsic_pow(struct hlsl_ctx *ctx,
         const struct parse_initializer *params, const struct vkd3d_shader_location *loc)
 {
-    struct hlsl_ir_node *log, *mul;
+    struct hlsl_ir_node *log, *mul, *exp;
 
     if (!elementwise_intrinsic_float_convert_args(ctx, params, loc))
         return false;
@@ -4556,10 +4556,17 @@ static bool intrinsic_pow(struct hlsl_ctx *ctx,
     if (!(log = add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_LOG2, params->args[0], loc)))
         return NULL;
 
+    if (log->type == HLSL_IR_EXPR)
+        hlsl_ir_expr(log)->from_pow = true;
+
     if (!(mul = add_binary_arithmetic_expr(ctx, params->instrs, HLSL_OP2_MUL, params->args[1], log, loc)))
         return NULL;
 
-    return add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_EXP2, mul, loc);
+    if (!(exp = add_unary_arithmetic_expr(ctx, params->instrs, HLSL_OP1_EXP2, mul, loc)))
+        return NULL;
+    if (exp->type == HLSL_IR_EXPR)
+        hlsl_ir_expr(exp)->from_pow = true;
+    return exp;
 }
 
 static bool intrinsic_radians(struct hlsl_ctx *ctx,

@@ -1471,6 +1471,11 @@ struct hlsl_ir_node *hlsl_fold_constant_exprs(struct hlsl_ctx *ctx,
     if (!expr->operands[0].node)
         return false;
 
+    /* The log2/exp2 pair of a pow() stays unfolded until lower_pow_constant_exponent() has seen it:
+     * folding log2() of a negative constant to NaN here would lose the fxc result of pow(c, 2). */
+    if (expr->from_pow)
+        return false;
+
     if (instr->data_type->class > HLSL_CLASS_VECTOR)
         return false;
 

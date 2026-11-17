@@ -10235,6 +10235,151 @@ static bool hlsl_run_folding_passes(struct hlsl_ctx *ctx, struct hlsl_block *bod
     return any_progress;
 }
 
+/* fxc expands pow(x, c) for a constant c instead of exp2(c * log2(x)): c = 0 gives 1, 1 gives x,
+ * 0.5 gives 1 / rsq(x), -0.5 gives rsq(x), and an integer c is a square-and-multiply chain (then
+ * 1 / chain for c < 0) when that is not more instruction slots than log2 + mul + exp2 on dimx
+ * components (2 * dimx + 1 slots; the reciprocal costs dimx slots). Measured with fxc 47 on
+ * float, float2, float3 and float4, positive and negative exponents.
+ * The difference shows for negative x: x * x is positive, exp2(2 * log2(x)) is NaN. Shaders
+ * written for fxc rely on it. */
+static struct hlsl_ir_node *lower_pow_constant_exponent(struct hlsl_ctx *ctx,
+        struct hlsl_ir_node *instr, struct hlsl_block *block)
+{
+    struct hlsl_ir_node *mul, *log, *cnode, *x, *result, *base, *one;
+    struct hlsl_constant_value one_value = {0};
+    struct hlsl_ir_expr *exp, *mulexpr, *logexpr;
+    struct hlsl_type *type = instr->data_type;
+    unsigned int i, dimx, n, muls, bitcount, top;
+    struct hlsl_ir_constant *c;
+    bool negative;
+    float value;
+
+    if (instr->type != HLSL_IR_EXPR)
+        return NULL;
+    exp = hlsl_ir_expr(instr);
+    if (exp->op != HLSL_OP1_EXP2 || !exp->from_pow)
+        return NULL;
+    if (type->class != HLSL_CLASS_SCALAR && type->class != HLSL_CLASS_VECTOR)
+        return NULL;
+    if (type->e.numeric.type != HLSL_TYPE_FLOAT)
+        return NULL;
+    dimx = type->e.numeric.dimx;
+
+    mul = exp->operands[0].node;
+    if (mul->type == HLSL_IR_EXPR && hlsl_ir_expr(mul)->op == HLSL_OP1_LOG2)
+    {
+        /* exp2(1 * log2(x)): the multiplication by one is already folded away. */
+        log = mul;
+        cnode = NULL;
+    }
+    else
+    {
+        if (mul->type != HLSL_IR_EXPR || hlsl_ir_expr(mul)->op != HLSL_OP2_MUL)
+            return NULL;
+        mulexpr = hlsl_ir_expr(mul);
+        if (mulexpr->operands[0].node->type == HLSL_IR_CONSTANT)
+        {
+            cnode = mulexpr->operands[0].node;
+            log = mulexpr->operands[1].node;
+        }
+        else if (mulexpr->operands[1].node->type == HLSL_IR_CONSTANT)
+        {
+            cnode = mulexpr->operands[1].node;
+            log = mulexpr->operands[0].node;
+        }
+        else
+            return NULL;
+    }
+    if (log->type != HLSL_IR_EXPR || hlsl_ir_expr(log)->op != HLSL_OP1_LOG2)
+        return NULL;
+    logexpr = hlsl_ir_expr(log);
+    x = logexpr->operands[0].node;
+    /* A one-component vector (float1, a shader input) is as good as a scalar. */
+    if (x->data_type->class > HLSL_CLASS_VECTOR || x->data_type->e.numeric.dimx != dimx
+            || x->data_type->e.numeric.type != HLSL_TYPE_FLOAT)
+        return NULL;
+
+    if (cnode)
+    {
+        c = hlsl_ir_constant(cnode);
+        value = c->value.u[0].f;
+        for (i = 1; i < dimx; ++i)
+            if (c->value.u[i].f != value)
+                return NULL;
+    }
+    else
+    {
+        value = 1.0f;
+    }
+
+    one_value.u[0].f = 1.0f;
+    for (i = 1; i < dimx; ++i)
+        one_value.u[i].f = 1.0f;
+
+    if (value == 0.0f)
+        return hlsl_block_add_constant(ctx, block, type, &one_value, &instr->loc);
+    if (value == 1.0f)
+        return x;
+    if (value == 0.5f)
+    {
+        base = hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_RSQ, x, &instr->loc);
+        one = hlsl_block_add_constant(ctx, block, type, &one_value, &instr->loc);
+        return hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_DIV, one, base);
+    }
+    if (value == -0.5f)
+        return hlsl_block_add_unary_expr(ctx, block, HLSL_OP1_RSQ, x, &instr->loc);
+
+    if (value != (float)(int)value || value > 1024.0f || value < -1024.0f)
+        return NULL;
+    negative = value < 0.0f;
+    n = (unsigned int)(negative ? -(int)value : (int)value);
+    if (n < 2)
+    {
+        if (!negative)
+            return NULL;
+        one = hlsl_block_add_constant(ctx, block, type, &one_value, &instr->loc);
+        return hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_DIV, one, x);
+    }
+    for (top = 0, bitcount = 0, i = n; i; i >>= 1)
+    {
+        ++top;
+        bitcount += i & 1;
+    }
+    muls = (top - 1) + bitcount - 1;
+    if (muls + (negative ? dimx : 0) > 2 * dimx + 1)
+        return NULL;
+
+    result = NULL;
+    base = x;
+    while (n)
+    {
+        if (n & 1)
+            result = result ? hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, result, base) : base;
+        n >>= 1;
+        if (n)
+            base = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_MUL, base, base);
+    }
+    if (negative)
+    {
+        one = hlsl_block_add_constant(ctx, block, type, &one_value, &instr->loc);
+        result = hlsl_block_add_binary_expr(ctx, block, HLSL_OP2_DIV, one, result);
+    }
+    return result;
+}
+
+static bool clear_pow_marks(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
+{
+    struct hlsl_ir_expr *expr;
+
+    if (instr->type != HLSL_IR_EXPR)
+        return false;
+    expr = hlsl_ir_expr(instr);
+    if (!expr->from_pow)
+        return false;
+    expr->from_pow = false;
+    return true;
+}
+
 void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
 {
     bool progress;
@@ -10260,8 +10405,19 @@ void hlsl_run_const_passes(struct hlsl_ctx *ctx, struct hlsl_block *body)
     do
     {
         progress = hlsl_run_folding_passes(ctx, body);
+        progress |= replace_ir(ctx, lower_pow_constant_exponent, body);
         progress |= hlsl_transform_ir(ctx, flatten_conditional_branches, body, NULL);
     } while (progress);
+
+    /* Whatever pow() could not be expanded is left as log2/exp2: let it fold now. */
+    if (hlsl_transform_ir(ctx, clear_pow_marks, body, NULL))
+    {
+        do
+        {
+            progress = hlsl_run_folding_passes(ctx, body);
+            progress |= hlsl_transform_ir(ctx, flatten_conditional_branches, body, NULL);
+        } while (progress);
+    }
 }
 
 static enum vsir_data_type vsir_data_type_from_hlsl_type(struct hlsl_ctx *ctx, const struct hlsl_type *type)

@@ -820,6 +820,9 @@ struct hlsl_ir_expr
     struct hlsl_ir_node node;
     enum hlsl_ir_expr_op op;
     struct hlsl_src operands[HLSL_MAX_OPERANDS];
+    /* Set on the LOG2 and EXP2 nodes that pow() lowers to, so that a constant exponent can later be
+     * expanded the way fxc does (x*x, rsq, 1/x, ...) without touching a user-written exp2() or log2(). */
+    bool from_pow;
 };
 
 enum hlsl_ir_jump_type
