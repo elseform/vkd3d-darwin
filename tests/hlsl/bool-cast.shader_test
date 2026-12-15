@@ -58,3 +58,27 @@ if(sm<4)  uniform 0 float4 1.0 1.0 1.0 0.0
 if(sm>=4) uniform 0 uint4 0x00000001 0x00000002 0x80000000 0x00000000
 draw quad
 probe (0, 0) rgba (2.0, 2.0, 2.0, 0.0)
+
+% Negating a bool negates it as an int, so -true is -1. Subtraction
+% negates its right operand, so "1.0 - b" takes the same path.
+[require]
+shader model >= 4.0
+
+[pixel shader]
+uniform float4 x;
+
+float4 main() : sv_target
+{
+    bool b = x.x > 0.5;
+    bool c = x.y > 0.5;
+    int n = -b;
+    return float4(1.0 - b, n, x.z - c, -c);
+}
+
+[test]
+uniform 0 float4 1.0 0.0 3.0 0.0
+draw quad
+probe (0, 0) rgba (0.0, -1.0, 3.0, 0.0)
+uniform 0 float4 0.0 1.0 3.0 0.0
+draw quad
+probe (0, 0) rgba (1.0, 0.0, 2.0, -1.0)

@@ -1727,6 +1727,19 @@ static struct hlsl_ir_node *add_unary_arithmetic_expr(struct hlsl_ctx *ctx, stru
     if (arg->data_type->class == HLSL_CLASS_ERROR)
         return arg;
 
+    /* Like fxc, negate a bool as an int: -true is -1. Subtraction is built as
+     * an addition of the negated operand, so "1.0 - b" also gets here with a
+     * bool b. The backends cannot negate a bool. */
+    if (op == HLSL_OP1_NEG && hlsl_is_numeric_type(arg->data_type)
+            && arg->data_type->e.numeric.type == HLSL_TYPE_BOOL)
+    {
+        struct hlsl_type *int_type = hlsl_change_base_type(ctx, arg->data_type, HLSL_TYPE_INT);
+
+        if (!(arg = add_implicit_conversion(ctx, block, arg, int_type, loc)))
+            return NULL;
+        args[0] = arg;
+    }
+
     return add_expr(ctx, block, op, args, arg->data_type, loc);
 }
 

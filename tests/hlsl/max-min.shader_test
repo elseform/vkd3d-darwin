@@ -108,7 +108,7 @@ probe (0, 0) u32(2, 1, 2, 1)
 format r32g32b32a32-sint
 size (2d, 640, 480)
 
-[pixel shader todo]
+[pixel shader]
 uniform int2 u;
 
 int4 main() : sv_target
@@ -118,5 +118,5 @@ int4 main() : sv_target
 
 [test]
 uniform 0 int4 -1 -2 0 0
-todo(sm<6 | msl) draw quad
+todo(msl) draw quad
 probe (0, 0) i32(-1, -2, -1, -2)
